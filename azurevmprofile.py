@@ -4,6 +4,7 @@ GitHub Repository: https://github.com/samatild/azvmprofilefetcher
 """
 
 import argparse
+from pathlib import Path
 import sys
 
 import requests
@@ -138,9 +139,9 @@ def print_section_header(title):
 
 
 def print_field(name, value):
-    if value == 'N/A' or value == '' or value == []:
-        color_code = color(WARNING)
-    elif isinstance(value, str) and value.lower().startswith('error'):
+    if not has_value(value):
+        return
+    if isinstance(value, str) and value.lower().startswith('error'):
         color_code = color(FAIL)
     else:
         color_code = color(OKGREEN)
@@ -151,63 +152,113 @@ def print_field(name, value):
     print_out(line)
 
 
+def has_value(value):
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() not in ('', 'N/A')
+    if isinstance(value, dict):
+        return any(has_value(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_value(item) for item in value)
+    return True
+
+
+def print_section(title, fields):
+    fields = [(name, value) for name, value in fields if has_value(value)]
+    if fields:
+        print_section_header(title)
+        for name, value in fields:
+            print_field(name, value)
+
+
+def format_disk(disk):
+    details = []
+    for label, value in [
+        ('Size', (
+            f"{disk['diskSizeGB']} GB"
+            if has_value(disk.get('diskSizeGB')) else None
+        )),
+        ('Caching', disk.get('caching')),
+        ('Write Accelerator', disk.get('writeAcceleratorEnabled')),
+        ('ADE enabled', disk.get('encryptionSettings', {}).get('enabled')),
+        ('Ultra', disk.get('isUltraDisk')),
+        ('LUN', disk.get('lun')),
+    ]:
+        if has_value(value):
+            details.append(f'{label}: {value}')
+    name = disk.get('name')
+    if has_value(name):
+        return f"{name} ({', '.join(details)})" if details else name
+    return ', '.join(details)
+
+
+def get_local_nvme_disks():
+    if sys.platform != 'linux':
+        return []
+    try:
+        devices = sorted(Path('/sys/block').glob('nvme*'))
+    except OSError:
+        return []
+    disks = []
+    for device in devices:
+        try:
+            model = (device / 'device' / 'model').read_text().strip()
+            if not model.startswith('Microsoft NVMe Direct Disk'):
+                continue
+            # Linux sysfs reports capacity in 512-byte sectors.
+            size_bytes = int((device / 'size').read_text()) * 512
+            if size_bytes > 0:
+                disks.append((device.name, size_bytes))
+        except (OSError, ValueError):
+            continue
+    return disks
+
+
 def display_summary(metadata):
     compute_data = metadata.get('compute', {})
     network_data = metadata.get('network', {})
 
-    print_section_header("VM Details")
-    for field in [
+    detail_fields = [
         'vmId', 'subscriptionId', 'resourceGroupName', 'resourceId',
         'name', 'vmSize', 'location', 'azEnvironment', 'osType',
         'physicalZone', 'placementGroupId', 'zone', 'provider',
         'version', 'priority', 'evictionPolicy',
         'isHostCompatibilityLayerVm', 'licenseType', 'tags',
         'tagsList', 'userData'
+    ]
+    print_section("VM Details", (
+        (field, compute_data.get(field)) for field in detail_fields
+    ))
+
+    for key, title, fields in [
+        ('plan', 'VM Plan', ['name', 'product', 'publisher']),
+        ('extendedLocation', 'Extended Location', ['type', 'name']),
+        ('hostGroup', 'Host Group', ['id']),
+        ('host', 'Host', ['id']),
     ]:
-        print_field(field, compute_data.get(field, 'N/A'))
+        section = compute_data.get(key, {})
+        if isinstance(section, dict):
+            print_section(title, (
+                (field, section.get(field)) for field in fields
+            ))
 
-    if 'plan' in compute_data:
-        print_section_header("VM Plan")
-        plan = compute_data.get('plan', {})
-        for field in ['name', 'product', 'publisher']:
-            print_field(field, plan.get(field, 'N/A'))
-
-    if 'extendedLocation' in compute_data:
-        print_section_header("Extended Location")
-        extloc = compute_data.get('extendedLocation', {})
-        for field in ['type', 'name']:
-            print_field(field, extloc.get(field, 'N/A'))
-
-    if 'hostGroup' in compute_data:
-        print_section_header("Host Group")
-        hostgroup = compute_data.get('hostGroup', {})
-        print_field('id', hostgroup.get('id', 'N/A'))
-    if 'host' in compute_data:
-        print_section_header("Host")
-        host = compute_data.get('host', {})
-        print_field('id', host.get('id', 'N/A'))
-
-    if 'additionalCapabilities' in compute_data:
-        print_section_header("Additional Capabilities")
-        addcaps = compute_data.get('additionalCapabilities', {})
-        for k, v in addcaps.items():
-            print_field(k, v)
-
-    print_section_header("OS Profile")
+    addcaps = compute_data.get('additionalCapabilities', {})
+    print_section("Additional Capabilities", addcaps.items())
     os_profile = compute_data.get('osProfile', {})
-    for field in os_profile.keys():
-        print_field(field, os_profile.get(field, 'N/A'))
+    print_section("OS Profile", os_profile.items())
 
-    print_section_header("Image Reference")
-    image_ref = compute_data.get('storageProfile', {})
-    image_ref = image_ref.get('imageReference', {})
-    for field in [
+    storage_profile = compute_data.get('storageProfile', {})
+    image_ref = storage_profile.get('imageReference', {})
+    image_fields = [
         'publisher', 'offer', 'sku', 'version', 'id',
         'communityGalleryImageId', 'sharedGalleryImageId', 'exactVersion'
-    ]:
-        print_field(field, image_ref.get(field, 'N/A'))
+    ]
+    print_section("Image Reference", (
+        (field, image_ref.get(field)) for field in image_fields
+    ))
 
-    print_section_header("VM Compute")
+    compute_fields = []
     for field in [
         'vmScaleSetName',
         'virtualMachineScaleSet',
@@ -222,73 +273,72 @@ def display_summary(metadata):
         'plan',
         'securityProfile'
     ]:
-        value = compute_data.get(field, 'N/A')
+        value = compute_data.get(field)
         if field == 'publicKeys' and isinstance(value, list):
             for i, key in enumerate(value):
-                print_field(
-                    f"Public Key {i+1}",
-                    f"{key.get('path', 'N/A')}: {key.get('keyData', 'N/A')}"
-                )
+                parts = [
+                    str(key[name]) for name in ('path', 'keyData')
+                    if has_value(key.get(name))
+                ]
+                compute_fields.append((f"Public Key {i+1}", ': '.join(parts)))
         elif field == 'securityProfile' and isinstance(value, dict):
             for k, v in value.items():
-                print_field(f"Security {k}", v)
+                compute_fields.append((f"Security {k}", v))
         elif field == 'plan' and isinstance(value, dict):
             for k, v in value.items():
-                print_field(f"Plan {k}", v)
+                compute_fields.append((f"Plan {k}", v))
         elif field == 'virtualMachineScaleSet' and isinstance(value, dict):
-            print_field('Scale Set ID', value.get('id', 'N/A'))
+            compute_fields.append(('Scale Set ID', value.get('id')))
         else:
-            print_field(field, value)
+            compute_fields.append((field, value))
+    print_section("VM Compute", compute_fields)
 
-    print_section_header("VM Storage")
-    storage_profile = compute_data.get('storageProfile', {})
     os_disk = storage_profile.get('osDisk', {})
     data_disks = storage_profile.get('dataDisks', [])
     resource_disk = storage_profile.get('resourceDisk', {})
-    os_disk_str = (
-        f"{os_disk.get('name', 'N/A')} "
-        f"(Size: {os_disk.get('diskSizeGB', 'N/A')} GB, "
-        f"Caching: {os_disk.get('caching', 'N/A')}, "
-        f"Write Accelerator: "
-        f"{os_disk.get('writeAcceleratorEnabled', 'N/A')}, "
-        f"Encryption: "
-        f"{os_disk.get('encryptionSettings', {}).get('enabled', 'N/A')}"
-        ")"
-    )
-    print_field("OS Disk", os_disk_str)
+    storage_fields = [('OS Disk', format_disk(os_disk))]
     for i, disk in enumerate(data_disks):
-        data_disk_str = (
-            f"{disk.get('name', 'N/A')} "
-            f"(Size: {disk.get('diskSizeGB', 'N/A')} GB, "
-            f"Caching: {disk.get('caching', 'N/A')}, "
-            f"Write Accelerator: "
-            f"{disk.get('writeAcceleratorEnabled', 'N/A')}, "
-            f"Encryption: "
-            f"{disk.get('encryptionSettings', {}).get('enabled', 'N/A')}, "
-            f"Ultra: {disk.get('isUltraDisk', 'N/A')}, "
-            f"LUN: {disk.get('lun', 'N/A')})"
-        )
-        print_field(f"Data Disk {i+1}", data_disk_str)
-    if resource_disk:
-        print_field(
-            "Resource Disk Size (kB)",
-            resource_disk.get('size', 'N/A')
-        )
+        storage_fields.append((f"Data Disk {i+1}", format_disk(disk)))
+    resource_size = resource_disk.get('size')
+    if resource_size in ('0', 0):
+        resource_size = '0 (does not rule out local NVMe temp disks)'
+    storage_fields.append(('IMDS Resource Disk Size (kB)', resource_size))
+    for i, (name, size_bytes) in enumerate(get_local_nvme_disks()):
+        storage_fields.append((
+            f"Local NVMe Temp Disk {i+1}",
+            f"{name} (Size: {size_bytes / 1024**3:g} GiB, Source: guest OS)"
+        ))
+    print_section("VM Storage", storage_fields)
 
-    print_section_header("VM Network")
+    network_fields = []
     interfaces = network_data.get('interface', [])
     for i, interface in enumerate(interfaces):
-        print_field(f"Interface {i+1} MAC", interface.get('macAddress', 'N/A'))
+        network_fields.append((
+            f"Interface {i+1} MAC", interface.get('macAddress')
+        ))
         ipv4 = interface.get('ipv4', {})
         for ip in ipv4.get('ipAddress', []):
-            print_field("  IPv4", f"{ip.get('privateIpAddress', 'N/A')} "
-                        f"(Public: {ip.get('publicIpAddress', 'N/A')})")
+            private = ip.get('privateIpAddress')
+            public = ip.get('publicIpAddress')
+            address = str(private) if has_value(private) else ''
+            if has_value(public):
+                address = (
+                    f"{address} (Public: {public})"
+                    if address else f"Public: {public}"
+                )
+            network_fields.append(("  IPv4", address))
         for subnet in ipv4.get('subnet', []):
-            print_field("  Subnet", f"{subnet.get('address', 'N/A')}/"
-                        f"{subnet.get('prefix', 'N/A')}")
+            address = subnet.get('address')
+            prefix = subnet.get('prefix')
+            if has_value(address) and has_value(prefix):
+                address = f"{address}/{prefix}"
+            elif has_value(prefix):
+                address = f"Prefix: {prefix}"
+            network_fields.append(("  Subnet", address))
         ipv6 = interface.get('ipv6', {})
         for ip in ipv6.get('ipAddress', []):
-            print_field("  IPv6", ip.get('privateIpAddress', 'N/A'))
+            network_fields.append(("  IPv6", ip.get('privateIpAddress')))
+    print_section("VM Network", network_fields)
 
 
 def main(argv=None):

@@ -83,7 +83,9 @@ created. A failed request may leave an empty newly created output file.
 Without `--output`, the script prints an ANSI-colored report to standard output,
 including when redirected. With `--output`, it appends the report to the selected
 file without color escape codes and prints no report to the console. Errors go
-to standard error in either mode.
+to standard error in either mode. Empty fields and sections with no populated
+fields are omitted to keep the report compact. Meaningful `false` and `0` values
+remain visible.
 
 The following is a shortened, **synthetic** example with color omitted. It is
 not output from a real customer or lab VM.
@@ -104,19 +106,33 @@ location: eastus
 VM Network
 ========================================
 Interface 1 MAC: 001122334455
-  IPv4: 192.0.2.10 (Public: N/A)
+  IPv4: 192.0.2.10
   Subnet: 192.0.2.0/24
 ```
 
 ### Interpreting the report
 
-- `N/A` represents an empty or absent metadata field, not a failed health check.
+- Empty strings, empty lists/objects, and absent values are hidden. Their omission
+  means IMDS provided no value, not necessarily that the feature is disabled.
 - Fields vary by VM configuration. Dedicated hosts, scale sets, marketplace
   plans, gallery images, data disks, and temporary disks may not apply.
 - Metadata strings such as `"false"` are displayed as returned by IMDS.
 - `userData`, when present, remains Base64 encoded. Encoding is not encryption.
 - The script uses API version `2025-04-07`, covering the newer fields it displays,
   including physical zones, host information, security type, and gallery images.
+- Disk `ADE enabled` reports only `encryptionSettings.enabled` for Azure Disk
+  Encryption. It does **not** indicate the overall encryption state. Encryption
+  at host is reported separately as `Security encryptionAtHost`; Azure managed
+  disks also have server-side encryption at rest.
+- `IMDS Resource Disk Size (kB)` is the value returned by IMDS, not a complete
+  temporary-storage inventory. In particular, zero does not rule out local NVMe
+  temporary disks.
+- On Linux, the script additionally reads `/sys/block` to list temporary NVMe
+  disks identified by the `Microsoft NVMe Direct Disk` model. Their guest-visible
+  capacity is reported in GiB, separately from IMDS. This read-only discovery
+  requires no sudo, external command, or additional dependency. It skips
+  inaccessible devices; no result does not prove that no temporary disks exist.
+  Windows guest NVMe discovery is not implemented.
 
 ## Data handling
 
@@ -131,7 +147,8 @@ support reports using your organization's approved handling and retention rules.
 The output file uses normal OS file permissions; the script does not restrict
 access on your behalf.
 
-The script performs a read-only HTTP GET to the local IMDS instance endpoint.
+The script performs a read-only HTTP GET to the local IMDS instance endpoint
+and, on Linux, reads local sysfs disk information.
 It does not upload reports, call Azure management APIs, retrieve managed identity
 tokens, change VM configuration, or write files unless `--output` is supplied.
 
@@ -170,6 +187,9 @@ deliberately invalid proxy settings, missing/unwritable output directories, and
 an unreachable IMDS endpoint in an isolated network namespace. Regression tests
 also cover timeout, HTTP, invalid JSON, invalid response structure, and write/close
 failures.
+Additional checks cover suppression of empty fields and sections, preservation
+of false/zero values, explicit ADE labeling, and separate Linux NVMe capacity
+reporting.
 
 Run the regression tests without contacting IMDS:
 
