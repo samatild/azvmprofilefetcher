@@ -1,57 +1,184 @@
 # Profile Fetcher for Azure VM
 
-## Description
+## Overview
 
-This Python script fetches and displays metadata for an Azure VM using Azure's Instance Metadata Service (IMDS).
+Collect a readable profile of the Azure VM on which the script runs using
+[Azure Instance Metadata Service (IMDS)](https://learn.microsoft.com/azure/virtual-machines/instance-metadata-service).
+The report includes VM identity and placement, OS and image information,
+compute settings, disks, and network interfaces.
 
-- Fetches VM metadata including VM details, OS profile, VM compute, VM storage, and VM network.
-- Displays the metadata in a visually appealing and organized manner in the console (with color).
-- Supports output to a plain text file (no color codes) using the `--output` option.
-- Fully PEP8-compliant and robust error handling.
+This is an inventory report for support and troubleshooting, not a health
+assessment or a complete export of the Azure resource configuration.
+
+## Prerequisites
+
+- Run **inside the target Azure VM**. IMDS is not accessible from your workstation
+  or Cloud Shell for inspecting a different VM.
+- Python 3 and the `requests` dependency specified in `requirements.txt`.
+- Access to IMDS at `169.254.169.254` using the VM's primary NIC and primary IP.
+  DHCP must be enabled as required by IMDS.
+- Write permission to the destination directory when using `--output`.
+
+No Azure sign-in, Azure CLI, Azure RBAC role, managed identity, or root/admin
+privileges are required to query this instance metadata endpoint.
+
+### Installation
+
+Download and review
+[`azurevmprofile.py`](https://github.com/samatild/azvmprofilefetcher/blob/main/azurevmprofile.py)
+and [`requirements.txt`](https://github.com/samatild/azvmprofilefetcher/blob/main/requirements.txt),
+or clone this repository. Install dependencies in a virtual environment rather
+than changing the VM's system Python packages.
+
+Linux, from the repository directory:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Windows PowerShell, from the repository directory:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Some Linux distributions require an additional OS package to create virtual
+environments. Follow your distribution's Python installation guidance if needed.
+After installing dependencies, report generation requires no internet access;
+it only queries the local IMDS endpoint.
 
 ## Usage
 
-To download and run the script directly from GitHub, execute the following command:
+With the Linux virtual environment activated:
 
 ```bash
-curl -s https://raw.githubusercontent.com/samatild/azvmprofilefetcher/main/azurevmprofile.py | python3
+python azurevmprofile.py
+python azurevmprofile.py --output myvmprofile.txt
+python azurevmprofile.py --help
 ```
 
-Or, if you have the file locally:
+On Windows, use the virtual environment's interpreter:
 
-```bash
-python3 azurevmprofile.py
+```powershell
+.\.venv\Scripts\python.exe azurevmprofile.py
+.\.venv\Scripts\python.exe azurevmprofile.py --output myvmprofile.txt
 ```
 
-### Command-Line Options
+### Parameters
 
-- `--output <filename>`: Append output to the specified file (plain text, no color codes).
+| Name | Description | Required | Default |
+| --- | --- | --- | --- |
+| `--output <filename>` | Append a plain-text report to this UTF-8 file instead of printing it. | No | Color console output |
+| `-h`, `--help` | Display usage and exit without querying IMDS. | No | N/A |
 
-#### Example:
+Relative output paths are resolved from the current working directory. Existing
+files are **appended to, not overwritten**; missing parent directories are not
+created. A failed request may leave an empty newly created output file.
 
-```bash
-python3 azurevmprofile.py --output myvmprofile.txt
-```
+## Output
 
-## Example Output
+Without `--output`, the script prints an ANSI-colored report to standard output,
+including when redirected. With `--output`, it appends the report to the selected
+file without color escape codes and prints no report to the console. Errors go
+to standard error in either mode.
 
-Console output:
-```
+The following is a shortened, **synthetic** example with color omitted. It is
+not output from a real customer or lab VM.
+
+```text
 ========================================
 VM Details
 ========================================
-vmId: 7501ac24-e11a-406d-903d-1d818d15cd3e
+vmId: 00000000-0000-0000-0000-000000000001
+subscriptionId: 00000000-0000-0000-0000-000000000002
+resourceGroupName: example-rg
+resourceId: /subscriptions/00000000-0000-0000-0000-000000000002/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachines/example-vm
+name: example-vm
+vmSize: Standard_D2s_v5
+location: eastus
 ...
+========================================
+VM Network
+========================================
+Interface 1 MAC: 001122334455
+  IPv4: 192.0.2.10 (Public: N/A)
+  Subnet: 192.0.2.0/24
 ```
 
+### Interpreting the report
 
+- `N/A` represents an empty or absent metadata field, not a failed health check.
+- Fields vary by VM configuration. Dedicated hosts, scale sets, marketplace
+  plans, gallery images, data disks, and temporary disks may not apply.
+- Metadata strings such as `"false"` are displayed as returned by IMDS.
+- `userData`, when present, remains Base64 encoded. Encoding is not encryption.
+- The script uses API version `2025-04-07`, covering the newer fields it displays,
+  including physical zones, host information, security type, and gallery images.
 
-## Requirements
+## Data handling
 
-- Python 3.x
-- `requests` library (install with `pip install requests`)
+**Reports are not automatically redacted.** They can contain subscription and VM
+IDs, resource names and paths, administrator usernames, IP and MAC addresses,
+SSH public keys, tags, and `userData`. Tags and provisioning data may themselves
+contain sensitive information.
 
-## Notes
+Review and sanitize reports before attaching them to issues, PRs, documentation,
+or other public locations. Never publish real customer output. Store and share
+support reports using your organization's approved handling and retention rules.
+The output file uses normal OS file permissions; the script does not restrict
+access on your behalf.
 
-- When using `--output`, all color formatting is disabled for clean logs.
-- The script is designed to run inside an Azure VM (IMDS is only accessible from within the VM).
+The script performs a read-only HTTP GET to the local IMDS instance endpoint.
+It does not upload reports, call Azure management APIs, retrieve managed identity
+tokens, change VM configuration, or write files unless `--output` is supplied.
+
+## Errors and limitations
+
+- HTTP requests explicitly ignore environment/system proxy settings and do not
+  follow redirects, as IMDS must be reached directly.
+- The connection timeout is 3.05 seconds and the read timeout is 10 seconds.
+  These are Requests timeouts, not a total wall-clock deadline. There are no
+  automatic retries.
+- Connectivity, timeout, non-200 HTTP, invalid JSON, unexpected top-level metadata
+  structure, and file I/O failures produce concise errors without a traceback.
+- HTTP errors such as 400, 429, and 500 include the status code. Check connectivity
+  and API version support; for throttling or transient service errors, retry later.
+- Some terminals do not render ANSI colors. Use `--output` for plain-text logs.
+- An output write failure can leave a partial report; inspect the exit code before
+  treating the file as a successful collection.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Report completed successfully, or help was displayed. |
+| `1` | Metadata retrieval or output-file operation failed. |
+| `2` | Invalid command-line arguments. |
+
+## Verification
+
+Verified on 2026-12-18:
+
+| Environment | Python | Requests | Scope |
+| --- | --- | --- | --- |
+| Windows workstation | 3.12.10 | 2.34.2 | Regression tests with mocked IMDS; no live Windows VM test |
+| Azure Linux 4.0 (Cloud Variant) VM | 3.14.10 | 2.33.1 | Regression tests and live IMDS execution |
+
+Live VM checks covered console output, repeated plain-text file appends,
+deliberately invalid proxy settings, missing/unwritable output directories, and
+an unreachable IMDS endpoint in an isolated network namespace. Regression tests
+also cover timeout, HTTP, invalid JSON, invalid response structure, and write/close
+failures.
+
+Run the regression tests without contacting IMDS:
+
+```bash
+python -B -m unittest -v
+```
+
+## License and feedback
+
+Provided under the [MIT license](LICENSE), as-is and without warranty.
+Report problems or suggestions in this repository's
+[Issues](https://github.com/samatild/azvmprofilefetcher/issues).

@@ -3,9 +3,17 @@ Profile Fetcher for Azure VM
 GitHub Repository: https://github.com/samatild/azvmprofilefetcher
 """
 
-import requests
-import json
 import argparse
+import sys
+
+import requests
+
+IMDS_API_VERSION = '2025-04-07'
+IMDS_URL = (
+    'http://169.254.169.254/metadata/instance'
+    f'?api-version={IMDS_API_VERSION}'
+)
+IMDS_TIMEOUT = (3.05, 10)
 
 HEADER = '\033[96m'  # Cyan
 OKBLUE = '\033[94m'
@@ -18,6 +26,10 @@ UNDERLINE = '\033[4m'
 WHITE = '\033[97m'  # Bright white
 
 USE_COLOR = True
+
+
+class MetadataError(Exception):
+    """An IMDS request failed or returned an invalid response."""
 
 
 def color(code):
@@ -36,16 +48,44 @@ def replace_empty_strings(obj):
 
 
 def fetch_vm_metadata():
-    url = "http://169.254.169.254/metadata/instance?api-version=2020-09-01"
     headers = {'Metadata': 'true'}
-    response = requests.get(url, headers=headers)
-    if response.status_code == 200:
-        metadata = json.loads(response.text)
-        return replace_empty_strings(metadata)
-    else:
-        raise Exception(
-            f"Failed to fetch metadata, status code: {response.status_code}"
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(
+                IMDS_URL, headers=headers, timeout=IMDS_TIMEOUT,
+                allow_redirects=False
+            )
+    except requests.Timeout as exc:
+        raise MetadataError(
+            'IMDS request timed out. Run inside an Azure VM and check '
+            'connectivity to 169.254.169.254.'
+        ) from exc
+    except requests.RequestException as exc:
+        raise MetadataError(
+            'Could not retrieve IMDS metadata. Run inside an Azure VM and '
+            'check connectivity to 169.254.169.254.'
+        ) from exc
+
+    if response.status_code != 200:
+        raise MetadataError(
+            f'IMDS returned HTTP {response.status_code}. Check IMDS '
+            'connectivity and API version support.'
         )
+    try:
+        metadata = response.json()
+    except ValueError as exc:
+        raise MetadataError('IMDS returned invalid JSON.') from exc
+    if (
+        not isinstance(metadata, dict)
+        or not isinstance(metadata.get('compute'), dict)
+        or not isinstance(metadata.get('network'), dict)
+    ):
+        raise MetadataError(
+            'IMDS returned an unexpected metadata structure; expected '
+            'compute and network objects.'
+        )
+    return replace_empty_strings(metadata)
 
 
 def get_arg_parser():
@@ -77,8 +117,9 @@ def set_output_file(filename):
 def close_output_file():
     global _output_file
     if _output_file:
-        _output_file.close()
+        output_file = _output_file
         _output_file = None
+        output_file.close()
 
 
 def print_out(text):
@@ -160,7 +201,10 @@ def display_summary(metadata):
     print_section_header("Image Reference")
     image_ref = compute_data.get('storageProfile', {})
     image_ref = image_ref.get('imageReference', {})
-    for field in ['publisher', 'offer', 'sku', 'version', 'id']:
+    for field in [
+        'publisher', 'offer', 'sku', 'version', 'id',
+        'communityGalleryImageId', 'sharedGalleryImageId', 'exactVersion'
+    ]:
         print_field(field, image_ref.get(field, 'N/A'))
 
     print_section_header("VM Compute")
@@ -247,12 +291,24 @@ def display_summary(metadata):
             print_field("  IPv6", ip.get('privateIpAddress', 'N/A'))
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = get_arg_parser()
-    args = parser.parse_args()
-    set_output_file(args.output)
+    args = parser.parse_args(argv)
     try:
-        metadata = fetch_vm_metadata()
-        display_summary(metadata)
-    finally:
-        close_output_file()
+        try:
+            set_output_file(args.output)
+            metadata = fetch_vm_metadata()
+            display_summary(metadata)
+        finally:
+            close_output_file()
+    except MetadataError as exc:
+        print(f'Error: {exc}', file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f'Error: Could not write profile output: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
