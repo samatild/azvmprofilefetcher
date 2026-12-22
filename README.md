@@ -1,5 +1,13 @@
 # Profile Fetcher for Azure VM
 
+## Quick run
+
+Run inside the Azure VM, with Python 3 and `requests` installed:
+
+```bash
+curl -s https://raw.githubusercontent.com/samatild/azvmprofilefetcher/main/azurevmprofile.py | python3
+```
+
 ## Overview
 
 Collect a readable profile of the Azure VM on which the script runs using
